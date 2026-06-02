@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  ::-webkit-scrollbar {
+    width: 4px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #e8e8f0;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #9999bb;
+    border-radius: 2px;
+  }
+}
+
+@layer components {
+  .time-slot {
+    @apply border-b border-[#e0e0ec] relative;
+    height: 60px;
+  }
+  .time-label {
+    @apply absolute left-0 top-0 w-16 text-xs text-[#9999bb] font-mono pt-1 px-2 select-none;
+  }
+}

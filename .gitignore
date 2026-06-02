@@ -1,0 +1,50 @@
+# ─── Dependencies ───────────────────────────────
+node_modules/
+**/node_modules/
+
+# ─── Environment / Secrets ──────────────────────
+.env
+.env.local
+.env.*.local
+backend/.env
+frontend/.env
+
+# ─── Next.js ────────────────────────────────────
+.next/
+frontend/.next/
+frontend/out/
+
+# ─── Build outputs ──────────────────────────────
+dist/
+build/
+out/
+target/
+
+# ─── Prisma ─────────────────────────────────────
+# Keep schema.prisma but ignore generated migrations if you prefer
+# prisma/migrations/   ← I recommend REMOVING this line (see note below)
+
+# ─── Logs ───────────────────────────────────────
+*.log
+logs/
+npm-debug.log*
+
+# ─── OS files ───────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── IDE ────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+
+# ─── Kilocode ───────────────────────────────────
+# (nothing needed — .kilocode/.gitignore handles its own exclusions)
+# When you recreate the project add .gitignore in kilocoe (if it's not there)
+
+# ─── Java leftovers (safe to keep) ──────────────
+*.class
+*.war
+*.jar
