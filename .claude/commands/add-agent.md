@@ -13,7 +13,7 @@ Creates a new agent file following the project's agent pattern.
 ## Steps Claude Code Should Follow
 1. Create `backend/src/agents/<name>Agent.js`
 2. Follow the same structure as `schedulerAgent.js` or `priorityAgent.js`
-3. Export a single async function: `run({ tasks, userMemory, llmClient })`
+3. Export a single async function: `run({ tasks, userMemory, onChunk })`
 4. Register it in `orchestrator.js` under the appropriate intent
 5. Add a checklist item in `TASKS.md`
 
@@ -23,13 +23,20 @@ Creates a new agent file following the project's agent pattern.
  * <Name>Agent.js — <Responsibility>
  * Called by orchestrator.js when intent matches.
  */
-import llmClient from '../llm/llmClient.js';
+import { runAgenticLoop } from '../llm/llmClient.js';
+import { TASK_TOOLS } from '../tools/taskTools.js';
 
-export async function run({ tasks, userMemory }) {
-  const response = await llmClient.complete({
+export async function run({ tasks, userMemory, onChunk }) {
+  // Agents always use runAgenticLoop() — never re-implement the tool loop
+  return runAgenticLoop({
     system: `You are a specialized agent responsible for: <responsibility>`,
     messages: [{ role: 'user', content: JSON.stringify({ tasks, userMemory }) }],
+    tools: TASK_TOOLS,
+    onChunk,
   });
-  return response;
 }
 ```
+
+## Rule
+Agents never call llmClient.complete() or llmClient.stream() directly.
+Always use runAgenticLoop() so tool execution and hooks are guaranteed.
