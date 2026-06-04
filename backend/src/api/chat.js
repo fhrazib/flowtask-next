@@ -2,54 +2,64 @@
  * chat.js — SSE Streaming Chat Endpoint
  * =======================================
  * Agentic Concepts #1 (Tool Use) + #2 (MCP) + #3 (Streaming SSE)
- *                  + #4 (Multi-Agent Orchestration) + #11 (Slash Commands)
+ *                  + #4 (Multi-Agent Orchestration) + #5 (Short-term Memory)
+ *                  + #6 (Long-term Memory) + #7 (Prompt Caching) + #11 (Slash Commands)
  *
- * DAY 4 CHANGES:
- * - Removed: direct runAgenticLoop() call
- * - Removed: direct TASK_TOOLS import (orchestrator owns tool routing now)
- * - Added: runOrchestrator() from orchestrator.js
- * - Added: onAgentEvent callback → new SSE event type "agent_*" for frontend
+ * DAY 5 CHANGES:
+ * ──────────────
+ * Added: sessionId from request body → drives short-term memory
+ * Added: loadMemoryAsSystemContext(userId) → user preferences injected into system prompt
+ * Added: buildCachedSystemPrompt() → system prompt now uses cache_control blocks
+ * Added: buildTaskSummary(tasks) → current tasks included in cached system prompt
+ * Added: setHistory() after orchestrator completes → saves full agentic loop history
+ * Added: GET /api/memory + POST /api/memory endpoints for preference management
+ * Added: POST /api/memory/seed for dev convenience (seed default prefs)
  *
- * WHAT CHANGED ARCHITECTURALLY:
- * ──────────────────────────────
- * Before Day 4:
- *   chat.js → runAgenticLoop() directly
+ * WHAT CHANGED ARCHITECTURALLY (Day 5):
+ * ──────────────────────────────────────
+ * Before Day 5:
+ *   chat.js → runOrchestrator(messages from request body)
+ *   Every call: Claude has no memory of previous turns unless frontend sends history
+ *   System prompt: plain string, re-processed every call
  *
- * After Day 4:
- *   chat.js → runOrchestrator() → classifies intent
- *                               → schedulerAgent (if needed)
- *                               → priorityAgent (if needed)
- *                               → synthesis LLM call
- *                               → streams result back here
+ * After Day 5:
+ *   chat.js → loads short-term history from shortTerm.js (server owns the history)
+ *           → loads user preferences from DB via longTerm.js
+ *           → builds cached system prompt via promptCache.js
+ *           → runOrchestrator(history + cached system)
+ *           → saves updated history back to shortTerm.js
  *
- * chat.js still owns ONLY:
- *   1. SSE connection setup
- *   2. Slash command detection
- *   3. Calling runOrchestrator()
- *   4. Forwarding ALL SSE events (including new agent_* events)
- *   5. Telling frontend to refresh when tasks change
+ * Frontend no longer needs to send `history` in the request body.
+ * It only sends: { message, sessionId, userId }
+ * The server is now the source of truth for conversation state.
  *
- * NEW SSE EVENTS (Day 4):
- *   data: {"type":"agent_intent","intent":"scheduling|priority|both|simple"}
- *   data: {"type":"agent_start","agents":["scheduler","priority"]}
- *   data: {"type":"agent_complete"}
- *
- * These let the frontend show "🤖 Consulting scheduler..." while agents run.
+ * NEW ENDPOINTS:
+ *   GET  /api/memory/:userId          → load all user preferences
+ *   POST /api/memory/:userId          → save/update preferences
+ *   POST /api/memory/:userId/seed     → seed defaults (dev/onboarding use)
+ *   DELETE /api/memory/session/:id    → clear short-term session
  */
 
 import express from 'express';
+import { PrismaClient } from '@prisma/client';
 import { runOrchestrator } from '../agents/orchestrator.js';
 import { resolveSlashCommand } from '../slash/slashRegistry.js';
+import { getHistory, appendMessage, setHistory, clearHistory, getSessionCount } from '../memory/shortTerm.js';
+import { loadMemoryAsSystemContext, saveMemoryBulk, seedDefaultMemory, loadMemory } from '../memory/longTerm.js';
+import { buildCachedSystemPrompt, buildPlainSystemPrompt, buildTaskSummary } from '../llm/promptCache.js';
 
 const router = express.Router();
+const prisma = new PrismaClient();
 
 // ─── POST /api/chat ───────────────────────────────────────────────────────────
 router.post('/chat', async (req, res) => {
-  const { message, history = [] } = req.body;
+  // DAY 5: sessionId is now required. Frontend generates a UUID on mount and
+  // keeps it for the lifetime of the browser tab.
+  // userId is the logged-in user (for long-term memory lookup).
+  const { message, sessionId, userId } = req.body;
 
-  if (!message?.trim()) {
-    return res.status(400).json({ error: 'Message is required.' });
-  }
+  if (!message?.trim()) return res.status(400).json({ error: 'Message is required.' });
+  if (!sessionId)        return res.status(400).json({ error: 'sessionId is required.' });
 
   // ── SSE headers ───────────────────────────────────────────────────────────
   res.setHeader('Content-Type', 'text/event-stream');
@@ -64,52 +74,72 @@ router.post('/chat', async (req, res) => {
     // ── Slash command detection ────────────────────────────────────────────
     const resolved = resolveSlashCommand(message);
     const resolvedMessage = resolved ? resolved.prompt : message;
+    if (resolved) send({ type: 'slash_command', command: resolved.trigger });
 
-    if (resolved) {
-      console.log(`[chat] Slash command detected: ${resolved.trigger}`);
-      send({ type: 'slash_command', command: resolved.trigger });
-    }
+    // ── DAY 5: Load short-term history (server owns this now) ─────────────
+    // getHistory returns [] for new sessions — safe on first message
+    const history = getHistory(sessionId);
 
-    // Build message history
-    const messages = [
-      ...history,
-      { role: 'user', content: resolvedMessage },
-    ];
+    // ── DAY 5: Load long-term user context (DB preferences) ───────────────
+    // Returns formatted string like "## User Context\n- Name: Razib\n..."
+    // Empty string if user has no preferences yet — handled gracefully
+    const userContext = userId ? await loadMemoryAsSystemContext(userId) : '';
+    // TEMPORARY DEBUG
+    console.log('[debug] userContext:', userContext);
+
+    // ── DAY 5: Load current tasks for system prompt ────────────────────────
+    // Include tasks in system prompt so Claude always knows what exists.
+    // This is the block that benefits most from prompt caching — it's large
+    // and stable within a conversation turn.
+    const tasks = userId
+        ? await prisma.task.findMany({
+          where: { userId },
+          include: { area: true },
+          orderBy: { createdAt: 'desc' },
+          take: 50, // cap at 50 tasks to avoid huge prompts
+        })
+        : [];
+
+    const taskSummary = buildTaskSummary(tasks);
+
+    // ── DAY 5: Build cached system prompt ─────────────────────────────────
+    // Returns array of Anthropic content blocks with cache_control markers.
+    // llmClient reads these when cache=true is passed.
+    const systemPrompt = buildCachedSystemPrompt({ userContext, taskSummary });
+    console.log('[debug] systemPrompt type:', typeof systemPrompt, Array.isArray(systemPrompt), 'blocks:', systemPrompt.length);
+
+    // ── Append new user message to history ────────────────────────────────
+    // We do this BEFORE calling orchestrator so history is complete
+    appendMessage(sessionId, { role: 'user', content: resolvedMessage });
+    const messages = getHistory(sessionId);
 
     // ── Run the orchestrator ───────────────────────────────────────────────
-    // The orchestrator replaces the direct runAgenticLoop call.
-    // It decides whether to invoke specialist agents or handle directly.
-    //
-    // Three new callbacks compared to Day 3:
-    //
-    //   onChunk      — same as before, streams text chunks to browser
-    //   onToolUse    — same as before, notifies browser of tool calls
-    //   onAgentEvent — NEW: tells browser about orchestration activity
-    //
-    // onAgentEvent fires events like:
-    //   { type: 'agent_intent', intent: 'both' }
-    //   { type: 'agent_start', agents: ['scheduler', 'priority'] }
-    //   { type: 'agent_complete' }
-    //
-    // The frontend can use these to show a "thinking" indicator while
-    // agents are running (before streaming begins).
-    const tasksWereModified = await runOrchestrator({
+    // DAY 5 change: pass systemPrompt (cached blocks array) + cache: true
+    // Orchestrator passes these through to llmClient which applies cache_control
+    const { tasksModified, finalHistory } = await runOrchestrator({
       messages,
+      systemPrompt,   // NEW: pre-built cached prompt blocks
+      useCache: true, // NEW: tells llmClient to use cache_control mode
 
       onChunk: (text) => send({ type: 'chunk', text }),
 
       onToolUse: ({ name }) => send({ type: 'tool_start', tool: name }),
 
-      // Forward agent lifecycle events to frontend
       onAgentEvent: (event) => {
         send(event);
-        // Also log for learning/debugging — you can watch orchestration in terminal
         console.log(`[chat] Agent event: ${JSON.stringify(event)}`);
       },
     });
 
-    if (tasksWereModified) send({ type: 'tasks_updated' });
+    // ── DAY 5: Save updated history back to short-term store ───────────────
+    // The agentic loop adds tool_use and tool_result turns to history.
+    // We replace the session history with the complete post-loop history
+    // so the next turn has full context including intermediate tool calls.
+    if (finalHistory) {
+      setHistory(sessionId, finalHistory);
+    }
 
+    if (tasksModified) send({ type: 'tasks_updated' });
     send({ type: 'done' });
 
   } catch (err) {
@@ -118,6 +148,58 @@ router.post('/chat', async (req, res) => {
   } finally {
     res.end();
   }
+});
+
+// ─── GET /api/memory/:userId ──────────────────────────────────────────────────
+// Returns all stored preferences for a user.
+// Frontend uses this to populate the Settings panel.
+router.get('/memory/:userId', async (req, res) => {
+  try {
+    const memory = await loadMemory(req.params.userId);
+    res.json({ memory });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── POST /api/memory/:userId ─────────────────────────────────────────────────
+// Save/update one or more preferences.
+// Body: { work_hours_start: "09:00", focus_time: "morning", ... }
+router.post('/memory/:userId', async (req, res) => {
+  try {
+    await saveMemoryBulk(req.params.userId, req.body);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── POST /api/memory/:userId/seed ────────────────────────────────────────────
+// Seeds default preferences for a new user.
+// Call this on first login or from a setup script.
+// Safe to call multiple times — won't overwrite existing values.
+router.post('/memory/:userId/seed', async (req, res) => {
+  try {
+    const { displayName } = req.body;
+    await seedDefaultMemory(req.params.userId, displayName || 'User');
+    const memory = await loadMemory(req.params.userId);
+    res.json({ success: true, memory });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── DELETE /api/memory/session/:sessionId ────────────────────────────────────
+// Clear short-term memory for a session (user clicks "New Chat").
+router.delete('/memory/session/:sessionId', (req, res) => {
+  clearHistory(req.params.sessionId);
+  res.json({ success: true });
+});
+
+// ─── GET /api/memory/sessions/count ──────────────────────────────────────────
+// Debug endpoint — how many active sessions in memory.
+router.get('/memory/sessions/count', (_req, res) => {
+  res.json({ count: getSessionCount() });
 });
 
 // ─── GET /api/audit ───────────────────────────────────────────────────────────

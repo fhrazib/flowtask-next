@@ -51,6 +51,18 @@
  *   Simple (LLM):   2 calls (classifier → loop)
  *   Single agent:   3 calls (classifier → agent → synthesis)
  *   Both agents:    4 calls (classifier → scheduler+priority parallel → synthesis)
+ *
+ * DAY 5 CHANGES:
+ * ──────────────
+ * - Added `systemPrompt` param — pre-built cached blocks from promptCache.js
+ *   Replaces the hardcoded SIMPLE_SYSTEM_PROMPT on the simple/CRUD path.
+ *   Classifier and synthesis paths still use their own focused prompts
+ *   (they intentionally don't need user context or task list).
+ * - Added `useCache` param — forwarded to runAgenticLoop for Anthropic caching.
+ * - Return signature changed:
+ *     Before: return tasksWereModified (boolean)
+ *     After:  return { tasksModified, finalHistory }
+ *   chat.js uses finalHistory to persist the agentic loop history to shortTerm store.
  */
 
 import { runAgenticLoop } from '../llm/llmClient.js';
@@ -102,8 +114,12 @@ RULES:
 
 Today: ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`;
 
-// ─── System prompt for simple CRUD path ──────────────────────────────────────
-const SIMPLE_SYSTEM_PROMPT = `You are FlowTask AI — a smart, concise assistant for managing time-blocked tasks.
+// ─── Fallback system prompt for simple CRUD (used when no systemPrompt passed) ─
+// DAY 5 NOTE: This is now the FALLBACK only.
+// When chat.js passes systemPrompt (cached blocks with user context + task list),
+// that is used instead on the simple/CRUD path. This fallback only activates
+// if orchestrator is called without a systemPrompt (e.g. direct unit tests).
+const SIMPLE_SYSTEM_PROMPT_FALLBACK = `You are FlowTask AI — a smart, concise assistant for managing time-blocked tasks.
 
 You help users create, view, update, delete, and reschedule tasks through natural conversation.
 
@@ -152,8 +168,8 @@ function isObviouslySimple(message) {
     /\bhelp me organize\b/,
     /\bschedule everything\b/,
     /\boptimize my (day|schedule|tasks)\b/,
-    /\bblock time\b/,         // scheduling intent
-    /\bdeep work session\b.*\bwhen\b/, // asking WHEN, not adding one
+    /\bblock time\b/,
+    /\bdeep work session\b.*\bwhen\b/,
   ];
 
   if (agentSignals.some(r => r.test(msg))) return false;
@@ -177,92 +193,113 @@ function isObviouslySimple(message) {
  * ───────────────
  * Entry point called by chat.js. Replaces the direct runAgenticLoop call.
  *
- * @param {Object} params
- * @param {Array}  params.messages      - Conversation history + current message
- * @param {Function} params.onChunk     - SSE callback: streams text to browser
- * @param {Function} params.onToolUse   - SSE callback: notifies browser of tool calls
- * @param {Function} params.onAgentEvent - SSE callback: notifies browser of agent activity
- * @returns {boolean} tasksWereModified
+ * @param {Object}         params
+ * @param {Array}          params.messages       - Conversation history + current message
+ * @param {string|Array}   params.systemPrompt   - NEW Day 5: pre-built cached prompt from chat.js
+ *                                                 Array = Anthropic cache blocks (preferred)
+ *                                                 string = plain text (fallback / OpenAI)
+ *                                                 undefined = use SIMPLE_SYSTEM_PROMPT_FALLBACK
+ * @param {boolean}        params.useCache       - NEW Day 5: enable cache_control (Anthropic only)
+ * @param {Function}       params.onChunk        - SSE callback: streams text to browser
+ * @param {Function}       params.onToolUse      - SSE callback: notifies browser of tool calls
+ * @param {Function}       params.onAgentEvent   - SSE callback: notifies browser of agent activity
+ * @returns {{ tasksModified: boolean, finalHistory: Array }}
+ *   tasksModified — tells chat.js to send tasks_updated SSE event to frontend
+ *   finalHistory  — complete post-loop history (tool turns included), saved to shortTerm store
  */
-export async function runOrchestrator({ messages, onChunk, onToolUse, onAgentEvent }) {
+export async function runOrchestrator({
+                                        messages,
+                                        systemPrompt,       // DAY 5: pre-built cached blocks from chat.js (or undefined)
+                                        useCache = false,   // DAY 5: enable cache_control forwarding
+                                        onChunk,
+                                        onToolUse,
+                                        onAgentEvent,
+                                      }) {
   const userMessage = messages[messages.length - 1]?.content ?? '';
-  console.log(`[orchestrator] Received: "${userMessage.substring(0, 80)}..."`);
+  console.log(`[orchestrator] Received: "${String(userMessage).substring(0, 80)}..."`);
+
+  // Resolve which system prompt to use on the simple/CRUD path.
+  // If chat.js provided one (with user context + task list), use it.
+  // Otherwise fall back to the hardcoded one (backward compatible).
+  const effectiveSimplePrompt = systemPrompt ?? SIMPLE_SYSTEM_PROMPT_FALLBACK;
 
   // ── PRE-SCREEN: skip classifier for obvious CRUD ───────────────────────────
-  // isObviouslySimple() catches ~80% of everyday CRUD messages with regex.
-  // These go straight to runAgenticLoop — 1 LLM call total, no classifier tax.
-  // Only ambiguous messages (planning, prioritization) hit the LLM classifier.
-  if (isObviouslySimple(userMessage)) {
+  if (isObviouslySimple(String(userMessage))) {
     console.log('[orchestrator] Pre-screen hit — skipping classifier (obvious CRUD)');
-    onAgentEvent({ type: 'agent_intent', intent: 'simple', source: 'pre-screen' });
+    onAgentEvent?.({ type: 'agent_intent', intent: 'simple', source: 'pre-screen' });
 
     let tasksModified = false;
-    await runAgenticLoop({
+
+    // DAY 5: pass systemPrompt (cached blocks) + useCache through to runAgenticLoop
+    const result = await runAgenticLoop({
       messages,
-      system: SIMPLE_SYSTEM_PROMPT,
+      systemPrompt: effectiveSimplePrompt,
+      useCache,
       tools: TASK_TOOLS,
       onChunk,
       onToolUse: ({ name }) => {
-        onToolUse({ name });
+        onToolUse?.({ name });
         if (['create_task', 'update_task', 'delete_task', 'reschedule_task'].includes(name)) {
           tasksModified = true;
         }
       },
     });
-    return tasksModified;
+
+    // DAY 5: return object instead of bare boolean
+    return { tasksModified, finalHistory: result.finalHistory };
   }
 
   // ── STEP 1: Classify intent (LLM) ─────────────────────────────────────────
-  // Only reached when pre-screen couldn't confidently say "simple".
-  // This is a cheap, fast call (no tools, just classification).
+  // Note: classifier uses its own focused prompt — NOT the cached user prompt.
+  // The classifier only needs to understand the message intent, not user prefs.
   let intentRaw = '';
   await runAgenticLoop({
-    messages: [{ role: 'user', content: userMessage }],
-    system: CLASSIFIER_SYSTEM_PROMPT,
-    tools: [], // No tools — classifier just thinks
-    onChunk: (text) => { intentRaw += text; },
+    messages:     [{ role: 'user', content: String(userMessage) }],
+    systemPrompt: CLASSIFIER_SYSTEM_PROMPT,
+    useCache:     false,  // classifier prompt changes daily (date in prompt) — don't cache
+    tools:        [],
+    onChunk:      (text) => { intentRaw += text; },
   });
 
   let intent = 'simple'; // safe default
   try {
     const cleaned = intentRaw.replace(/```json|```/g, '').trim();
-    const parsed = JSON.parse(cleaned);
+    const parsed  = JSON.parse(cleaned);
     intent = parsed.intent ?? 'simple';
     console.log(`[orchestrator] Intent classified: "${intent}" — ${parsed.reasoning}`);
   } catch (e) {
     console.warn('[orchestrator] Intent parse failed, defaulting to simple:', intentRaw);
   }
 
-  // Notify frontend which agent path is being taken
-  onAgentEvent({ type: 'agent_intent', intent, source: 'classifier' });
+  onAgentEvent?.({ type: 'agent_intent', intent, source: 'classifier' });
 
   // ── STEP 2: Route to agents ────────────────────────────────────────────────
 
   // SIMPLE PATH: classifier said simple but pre-screen didn't catch it.
-  // e.g. "Can you add a task for me?" — has intent but no time signal.
   if (intent === 'simple') {
     console.log('[orchestrator] Classifier: simple path — bypassing agents');
     let tasksModified = false;
 
-    await runAgenticLoop({
+    const result = await runAgenticLoop({
       messages,
-      system: SIMPLE_SYSTEM_PROMPT,
+      systemPrompt: effectiveSimplePrompt,
+      useCache,
       tools: TASK_TOOLS,
       onChunk,
       onToolUse: ({ name }) => {
-        onToolUse({ name });
+        onToolUse?.({ name });
         if (['create_task', 'update_task', 'delete_task', 'reschedule_task'].includes(name)) {
           tasksModified = true;
         }
       },
     });
 
-    return tasksModified;
+    // DAY 5: return object
+    return { tasksModified, finalHistory: result.finalHistory };
   }
 
-  // AGENT PATHS: First fetch tasks so both agents can reuse the same data
-  // (avoid 2 redundant DB calls from inside each agent)
-  onAgentEvent({ type: 'agent_start', agents: intent === 'both' ? ['scheduler', 'priority'] : [intent] });
+  // AGENT PATHS: pre-fetch tasks so both agents reuse same data
+  onAgentEvent?.({ type: 'agent_start', agents: intent === 'both' ? ['scheduler', 'priority'] : [intent] });
 
   let tasks = [];
   try {
@@ -274,10 +311,8 @@ export async function runOrchestrator({ messages, onChunk, onToolUse, onAgentEve
   }
 
   // ── STEP 3: Run specialist agents ─────────────────────────────────────────
-  // PARALLEL EXECUTION: when both are needed, run simultaneously.
-  // Promise.all() — scheduling and priority are independent problems.
   let schedulerResult = null;
-  let priorityResult = null;
+  let priorityResult  = null;
 
   if (intent === 'scheduling') {
     schedulerResult = await runSchedulerAgent({ userMessage, tasks });
@@ -291,11 +326,11 @@ export async function runOrchestrator({ messages, onChunk, onToolUse, onAgentEve
     ]);
   }
 
-  onAgentEvent({ type: 'agent_complete' });
+  onAgentEvent?.({ type: 'agent_complete' });
 
-  // ── STEP 4: Synthesize results into a human response ──────────────────────
-  // LLM call #N — turns structured agent data into conversational output.
-  // This is what the user actually sees, streamed via SSE.
+  // ── STEP 4: Synthesize results ─────────────────────────────────────────────
+  // Synthesis uses its own focused prompt (not the user-context cached prompt).
+  // It only needs to know how to format agent output — user prefs not relevant here.
   const synthesisContext = buildSynthesisContext({
     userMessage,
     schedulerResult,
@@ -305,32 +340,31 @@ export async function runOrchestrator({ messages, onChunk, onToolUse, onAgentEve
 
   console.log('[orchestrator] Synthesizing final response');
 
-  await runAgenticLoop({
-    messages: [{ role: 'user', content: synthesisContext }],
-    system: SYNTHESIS_SYSTEM_PROMPT,
-    tools: [], // Synthesis is pure generation — no tools needed
+  const synthesisResult = await runAgenticLoop({
+    messages:     [{ role: 'user', content: synthesisContext }],
+    systemPrompt: SYNTHESIS_SYSTEM_PROMPT,
+    useCache:     false,  // synthesis prompt changes daily — don't cache
+    tools:        [],
     onChunk,
   });
 
-  // Tasks may have been modified by agents (e.g. priority agent updating DB)
-  // For now: assume modifications happened if scheduler ran (it reschedules)
-  return schedulerResult !== null;
+  // DAY 5: return object with finalHistory from synthesis loop
+  return {
+    tasksModified: schedulerResult !== null,
+    finalHistory:  synthesisResult.finalHistory,
+  };
 }
 
 // ─── Helper: build synthesis input ───────────────────────────────────────────
-// Packages agent outputs into a single message for the synthesis LLM call.
-// This is the "handoff document" between agents and the final response.
 function buildSynthesisContext({ userMessage, schedulerResult, priorityResult, taskCount }) {
   const parts = [`User asked: "${userMessage}"\nTotal tasks: ${taskCount}\n`];
 
   if (schedulerResult) {
-    parts.push(`SCHEDULER AGENT RESULT:
-${JSON.stringify(schedulerResult, null, 2)}`);
+    parts.push(`SCHEDULER AGENT RESULT:\n${JSON.stringify(schedulerResult, null, 2)}`);
   }
 
   if (priorityResult) {
-    parts.push(`PRIORITY AGENT RESULT:
-${JSON.stringify(priorityResult, null, 2)}`);
+    parts.push(`PRIORITY AGENT RESULT:\n${JSON.stringify(priorityResult, null, 2)}`);
   }
 
   parts.push('\nSynthesize the above into a clear, helpful response for the user.');
