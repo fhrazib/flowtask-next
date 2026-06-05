@@ -11,11 +11,47 @@
  *     → preHook() validates
  *       → toolExecutor.run() executes (this file)
  *         → postHook() logs
- *           → result sent back to Claude as tool_result 
+ *           → result sent back to Claude as tool_result
+ *
+ * DAY 6 CHANGES:
+ * ──────────────
+ * Added: import embedTask from taskEmbeddings.js
+ * Added: embedTask() call in updateTask() when status changes to DONE
+ *
+ * WHAT CHANGED ARCHITECTURALLY (Day 6):
+ * ──────────────────────────────────────
+ * Before Day 6:
+ *   updateTask() → DB update → return result
+ *   Completed tasks exist in DB but are invisible to Claude's planning
+ *
+ * After Day 6:
+ *   updateTask() → DB update → if DONE: embedTask() fire-and-forget → return result
+ *   Completed tasks are now embedded as vectors → searchable by semantic similarity
+ *   Claude can reference your actual history when planning ("you usually spend 90min on X")
+ *
+ * WHY FIRE-AND-FORGET (.catch not await)?
+ * ─────────────────────────────────────────
+ * await embedTask() would make the user WAIT for the Voyage AI API call to complete
+ * before getting their "Task marked done!" confirmation. That's ~300-500ms extra latency
+ * for a background enrichment that doesn't affect the immediate response.
+ *
+ * Fire-and-forget (.catch) means:
+ *   - User gets instant confirmation ✓
+ *   - Embedding happens in background ✓
+ *   - If embedding fails, task is still marked DONE ✓ (RAG degrades gracefully)
+ *   - If embedding fails, error is logged but NOT thrown ✓
+ *
+ * This is the correct pattern for non-critical async enrichment.
+ * Same pattern used in analytics, audit logging, cache warming.
  */
 
 import { PrismaClient } from '@prisma/client';
 import 'dotenv/config';
+
+// DAY 6: Import RAG embed function
+// embedTask() is called fire-and-forget when a task is marked DONE
+// It converts the task to a vector and stores it in task_embeddings table
+import { embedTask } from '../rag/taskEmbeddings.js';
 
 const prisma = new PrismaClient();
 const DEFAULT_USER_ID = process.env.DEFAULT_USER_ID || 'user_default';
@@ -134,6 +170,27 @@ async function updateTask({ id, title, description, status, priority, startTime,
       include: { area: true },
     });
 
+    // ── DAY 6: RAG — embed task on completion ─────────────────────────────────
+    // When a task is marked DONE, convert it to a vector and store in pgvector.
+    // This makes it retrievable by semantic similarity in future /plan calls.
+    //
+    // PATTERN: fire-and-forget with .catch()
+    // Why not await?
+    //   → User should not wait for Voyage AI API call (~300-500ms) just to see
+    //     "Task marked done!" The embedding is background enrichment, not critical.
+    // Why .catch()?
+    //   → If we omit .catch(), a failure throws an UnhandledPromiseRejection
+    //     which can crash the Node.js process. .catch() handles it gracefully.
+    // Result:
+    //   → User gets instant response ✓
+    //   → Embedding happens asynchronously in background ✓
+    //   → Failure is logged but never surfaces to user ✓
+    if (status === 'DONE') {
+      embedTask(task).catch(err =>
+          console.error('[toolExecutor] embedTask FULL ERROR:', err)
+      );
+    }
+
     return { success: true, task: _formatTask(task), message: `Task "${task.title}" updated.` };
   } catch (e) {
     console.error('[toolExecutor] update_task error:', e);
@@ -168,8 +225,8 @@ async function rescheduleTask({ id, newStartTime, newEndTime }) {
     }
 
     const duration = endTime
-      ? Math.round((endTime - new Date(newStartTime)) / 60000)
-      : existing.durationMin;
+        ? Math.round((endTime - new Date(newStartTime)) / 60000)
+        : existing.durationMin;
 
     const task = await prisma.task.update({
       where: { id },

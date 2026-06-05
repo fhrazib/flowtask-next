@@ -63,6 +63,35 @@
  *     Before: return tasksWereModified (boolean)
  *     After:  return { tasksModified, finalHistory }
  *   chat.js uses finalHistory to persist the agentic loop history to shortTerm store.
+ *
+ * DAY 6 CHANGES:
+ * ──────────────
+ * - Added: import { searchSimilarTasks, formatRagContext } from taskEmbeddings.js
+ * - Added: RAG context fetch before agent paths (scheduling, priority, both)
+ * - Added: ragContext injected into buildSynthesisContext()
+ * - Added: ragContext injected into SYNTHESIS_SYSTEM_PROMPT via parameter
+ *
+ * WHAT CHANGED ARCHITECTURALLY (Day 6):
+ * ──────────────────────────────────────
+ * Before Day 6:
+ *   Orchestrator → agents → synthesis
+ *   Claude only knows current tasks. No historical context.
+ *   "Plan my day" → generic suggestions with no awareness of your patterns.
+ *
+ * After Day 6:
+ *   Orchestrator → RAG search (vector similarity) → agents → synthesis
+ *   Claude now knows: "Last 3 times you did deep work, it took ~90min"
+ *   "Plan my day" → duration suggestions grounded in YOUR actual history.
+ *
+ * RAG only runs on agent paths (scheduling/priority/both).
+ * Simple CRUD paths skip RAG — no value in embedding context for "delete task X".
+ *
+ * WHY INJECT RAG INTO SYNTHESIS NOT AGENTS?
+ * ───────────────────────────────────────────
+ * The synthesis step is where Claude writes the final human-readable response.
+ * That is the right place to inject "based on your history, deep work takes 90min"
+ * because the synthesis prompt is the one talking directly to the user.
+ * Scheduler/priority agents work with structured task data — they don't need history.
  */
 
 import { runAgenticLoop } from '../llm/llmClient.js';
@@ -70,6 +99,11 @@ import { TASK_TOOLS } from '../tools/taskTools.js';
 import { run as executeTool } from '../tools/toolExecutor.js';
 import { runSchedulerAgent } from './schedulerAgent.js';
 import { runPriorityAgent } from './priorityAgent.js';
+
+// DAY 6: Import RAG search functions
+// searchSimilarTasks() — finds completed tasks semantically similar to query
+// formatRagContext()   — formats results into a prompt-ready string
+import { searchSimilarTasks, formatRagContext } from '../rag/taskEmbeddings.js';
 
 // ─── Intent classifier prompt ─────────────────────────────────────────────────
 // This is the orchestrator's ONLY job — route correctly.
@@ -99,6 +133,8 @@ Return ONLY a JSON object — no explanation, no markdown:
 
 // ─── Final synthesis prompt ───────────────────────────────────────────────────
 // After agents run, this prompt turns structured JSON data into a human reply.
+// DAY 6: ragContext is now appended dynamically in buildSynthesisContext()
+// so Claude sees historical task patterns when forming its response.
 const SYNTHESIS_SYSTEM_PROMPT = `You are FlowTask AI — a smart, concise assistant for managing time-blocked tasks.
 
 You will receive structured data from specialist agents (scheduler and/or priority ranker).
@@ -111,6 +147,8 @@ RULES:
 - If priority agent ranked tasks, show the top 3 with brief reasoning.
 - Always end with one clear "suggested next step".
 - Do NOT expose raw JSON or agent internals to the user.
+- If task history is provided, use it to suggest realistic durations based on past patterns.
+- Reference history naturally: "Based on your history, this usually takes about 90 minutes."
 
 Today: ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`;
 
@@ -195,22 +233,19 @@ function isObviouslySimple(message) {
  *
  * @param {Object}         params
  * @param {Array}          params.messages       - Conversation history + current message
- * @param {string|Array}   params.systemPrompt   - NEW Day 5: pre-built cached prompt from chat.js
- *                                                 Array = Anthropic cache blocks (preferred)
- *                                                 string = plain text (fallback / OpenAI)
- *                                                 undefined = use SIMPLE_SYSTEM_PROMPT_FALLBACK
- * @param {boolean}        params.useCache       - NEW Day 5: enable cache_control (Anthropic only)
+ * @param {string|Array}   params.systemPrompt   - Day 5: pre-built cached prompt from chat.js
+ * @param {boolean}        params.useCache       - Day 5: enable cache_control (Anthropic only)
+ * @param {string}         params.userId         - Day 6: needed for RAG user-scoped search
  * @param {Function}       params.onChunk        - SSE callback: streams text to browser
  * @param {Function}       params.onToolUse      - SSE callback: notifies browser of tool calls
  * @param {Function}       params.onAgentEvent   - SSE callback: notifies browser of agent activity
  * @returns {{ tasksModified: boolean, finalHistory: Array }}
- *   tasksModified — tells chat.js to send tasks_updated SSE event to frontend
- *   finalHistory  — complete post-loop history (tool turns included), saved to shortTerm store
  */
 export async function runOrchestrator({
                                         messages,
                                         systemPrompt,       // DAY 5: pre-built cached blocks from chat.js (or undefined)
                                         useCache = false,   // DAY 5: enable cache_control forwarding
+                                        userId,             // DAY 6: used for RAG search scoped to this user
                                         onChunk,
                                         onToolUse,
                                         onAgentEvent,
@@ -224,13 +259,14 @@ export async function runOrchestrator({
   const effectiveSimplePrompt = systemPrompt ?? SIMPLE_SYSTEM_PROMPT_FALLBACK;
 
   // ── PRE-SCREEN: skip classifier for obvious CRUD ───────────────────────────
+  // DAY 6 NOTE: RAG is NOT run on simple/CRUD path — no value in
+  // fetching task history for "delete task X" or "add meeting at 3pm".
   if (isObviouslySimple(String(userMessage))) {
     console.log('[orchestrator] Pre-screen hit — skipping classifier (obvious CRUD)');
     onAgentEvent?.({ type: 'agent_intent', intent: 'simple', source: 'pre-screen' });
 
     let tasksModified = false;
 
-    // DAY 5: pass systemPrompt (cached blocks) + useCache through to runAgenticLoop
     const result = await runAgenticLoop({
       messages,
       systemPrompt: effectiveSimplePrompt,
@@ -245,18 +281,17 @@ export async function runOrchestrator({
       },
     });
 
-    // DAY 5: return object instead of bare boolean
     return { tasksModified, finalHistory: result.finalHistory };
   }
 
   // ── STEP 1: Classify intent (LLM) ─────────────────────────────────────────
-  // Note: classifier uses its own focused prompt — NOT the cached user prompt.
-  // The classifier only needs to understand the message intent, not user prefs.
+  // Classifier uses its own focused prompt — NOT the cached user prompt.
+  // It only needs to understand the message intent, not user prefs.
   let intentRaw = '';
   await runAgenticLoop({
     messages:     [{ role: 'user', content: String(userMessage) }],
     systemPrompt: CLASSIFIER_SYSTEM_PROMPT,
-    useCache:     false,  // classifier prompt changes daily (date in prompt) — don't cache
+    useCache:     false,  // classifier prompt changes daily — don't cache
     tools:        [],
     onChunk:      (text) => { intentRaw += text; },
   });
@@ -276,6 +311,7 @@ export async function runOrchestrator({
   // ── STEP 2: Route to agents ────────────────────────────────────────────────
 
   // SIMPLE PATH: classifier said simple but pre-screen didn't catch it.
+  // DAY 6 NOTE: Still no RAG here — same reasoning as pre-screen path above.
   if (intent === 'simple') {
     console.log('[orchestrator] Classifier: simple path — bypassing agents');
     let tasksModified = false;
@@ -294,13 +330,16 @@ export async function runOrchestrator({
       },
     });
 
-    // DAY 5: return object
     return { tasksModified, finalHistory: result.finalHistory };
   }
 
-  // AGENT PATHS: pre-fetch tasks so both agents reuse same data
+  // ── AGENT PATHS: scheduling | priority | both ──────────────────────────────
+  // From here on, the user wants planning help.
+  // This is where RAG adds real value — inject historical task patterns.
+
   onAgentEvent?.({ type: 'agent_start', agents: intent === 'both' ? ['scheduler', 'priority'] : [intent] });
 
+  // Pre-fetch current tasks so both agents reuse same data
   let tasks = [];
   try {
     const result = await executeTool('get_tasks', {});
@@ -308,6 +347,37 @@ export async function runOrchestrator({
     console.log(`[orchestrator] Pre-fetched ${tasks.length} tasks for agents`);
   } catch (e) {
     console.warn('[orchestrator] Could not pre-fetch tasks:', e.message);
+  }
+
+  // ── DAY 6: RAG — fetch similar completed tasks ─────────────────────────────
+  // Before running agents, search the vector store for completed tasks
+  // semantically similar to the user's current message.
+  //
+  // WHY HERE (before agents, not inside agents)?
+  //   Agents produce structured data (JSON schedules, priority lists).
+  //   RAG context is narrative history — it belongs in the synthesis step
+  //   where Claude writes the final human response, not in structured planning.
+  //
+  // WHY await (not fire-and-forget)?
+  //   Unlike embedTask(), we NEED these results before synthesis runs.
+  //   The context must be in hand before we call Claude for the final response.
+  //
+  // Safe fallback: searchSimilarTasks() returns [] on any error,
+  // formatRagContext([]) returns '' — synthesis runs normally without history.
+  let ragContext = '';
+  if (userId) {
+    try {
+      onAgentEvent?.({ type: 'rag_search_start' });
+      const similarTasks = await searchSimilarTasks(String(userMessage), userId);
+      ragContext = formatRagContext(similarTasks);
+      if (ragContext) {
+        console.log(`[orchestrator] RAG: injecting ${similarTasks.length} similar tasks into synthesis`);
+        onAgentEvent?.({ type: 'rag_search_complete', count: similarTasks.length });
+      }
+    } catch (e) {
+      // RAG failure must never break the planning flow
+      console.warn('[orchestrator] RAG search failed, continuing without history:', e.message);
+    }
   }
 
   // ── STEP 3: Run specialist agents ─────────────────────────────────────────
@@ -329,13 +399,18 @@ export async function runOrchestrator({
   onAgentEvent?.({ type: 'agent_complete' });
 
   // ── STEP 4: Synthesize results ─────────────────────────────────────────────
-  // Synthesis uses its own focused prompt (not the user-context cached prompt).
-  // It only needs to know how to format agent output — user prefs not relevant here.
+  // DAY 6: ragContext is now passed into buildSynthesisContext()
+  // It gets appended to the synthesis input so Claude sees:
+  //   - What the user asked
+  //   - What the agents produced (schedule / priority list)
+  //   - What similar tasks looked like historically (RAG)
+  // Result: Claude can say "based on your history, deep work usually takes 90min"
   const synthesisContext = buildSynthesisContext({
     userMessage,
     schedulerResult,
     priorityResult,
     taskCount: tasks.length,
+    ragContext,           // DAY 6: historical task context from pgvector search
   });
 
   console.log('[orchestrator] Synthesizing final response');
@@ -348,7 +423,6 @@ export async function runOrchestrator({
     onChunk,
   });
 
-  // DAY 5: return object with finalHistory from synthesis loop
   return {
     tasksModified: schedulerResult !== null,
     finalHistory:  synthesisResult.finalHistory,
@@ -356,7 +430,11 @@ export async function runOrchestrator({
 }
 
 // ─── Helper: build synthesis input ───────────────────────────────────────────
-function buildSynthesisContext({ userMessage, schedulerResult, priorityResult, taskCount }) {
+// DAY 6: Added ragContext parameter
+// If RAG found similar tasks, their formatted history is appended here.
+// If RAG returned nothing (no history yet, or search failed), ragContext is ''
+// and the synthesis prompt works exactly as it did before Day 6.
+function buildSynthesisContext({ userMessage, schedulerResult, priorityResult, taskCount, ragContext }) {
   const parts = [`User asked: "${userMessage}"\nTotal tasks: ${taskCount}\n`];
 
   if (schedulerResult) {
@@ -365,6 +443,12 @@ function buildSynthesisContext({ userMessage, schedulerResult, priorityResult, t
 
   if (priorityResult) {
     parts.push(`PRIORITY AGENT RESULT:\n${JSON.stringify(priorityResult, null, 2)}`);
+  }
+
+  // DAY 6: Inject RAG context if available
+  // This is the moment where past experience meets current planning.
+  if (ragContext) {
+    parts.push(ragContext);
   }
 
   parts.push('\nSynthesize the above into a clear, helpful response for the user.');

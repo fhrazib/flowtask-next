@@ -1,11 +1,12 @@
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
-  // pgvector added on Day 6 (RAG)
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
 }
 
 model User {
@@ -75,7 +76,7 @@ enum Priority {
 model TaskEmbedding {
   id        String                       @id @default(cuid())
   taskId    String                       @unique
-  embedding String?  // placeholder — replaced with vector(1536) on Day 6
+  embedding Unsupported("vector(1024)")?
   createdAt DateTime                     @default(now())
 
   task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)

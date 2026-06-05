@@ -19,12 +19,32 @@
  *   not { tools: string[] }. Updated to handle both for safety.
  * - Added: slash_command event handler — shows a badge when a
  *   slash command fires so user knows it was detected.
+ *
+ * DAY 5/6 CHANGES:
+ * - Added: sessionId generated once on component mount via crypto.randomUUID()
+ *   Sent with every request so backend can maintain short-term memory per session.
+ * - Added: userId sent with every request so backend can:
+ *     Day 5: load long-term memory (user preferences)
+ *     Day 6: scope RAG vector search to this user's completed tasks
+ * - Removed: history from request body — server now owns conversation history.
+ *   The backend builds history from shortTerm.js, not from what frontend sends.
+ *
+ * WHY sessionId ON THE FRONTEND?
+ * ────────────────────────────────
+ * The backend uses sessionId as a key into its in-memory Map (shortTerm.js).
+ * Each browser tab gets its own UUID → its own conversation context.
+ * If the user opens two tabs, they get two independent chat sessions.
+ * crypto.randomUUID() generates a new UUID on every page mount — intentional.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const BACKEND_URL =
     process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:3001';
+
+// Default user ID — matches DEFAULT_USER_ID in backend .env
+// In a real app this would come from auth (JWT, session, etc.)
+const DEFAULT_USER_ID = process.env.NEXT_PUBLIC_DEFAULT_USER_ID || 'user_default';
 
 // Slash commands with descriptions (shown in autocomplete dropdown)
 // Keep in sync with slashRegistry.js on the backend
@@ -59,7 +79,10 @@ export default function ChatPanel({ onTasksUpdated }) {
 
   const messagesEndRef = useRef(null);
   const inputRef       = useRef(null);
-  const historyRef     = useRef([]); // short-term memory: conversation history
+
+  // DAY 5/6: sessionId generated once on mount — identifies this browser tab's session
+  // Used by backend shortTerm.js to maintain conversation history server-side
+  const sessionIdRef = useRef(crypto.randomUUID());
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -116,8 +139,10 @@ export default function ChatPanel({ onTasksUpdated }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: text,
-          history: historyRef.current, // send conversation history for context
+          message:   text,
+          sessionId: sessionIdRef.current, // DAY 5: server uses this for short-term memory
+          userId:    DEFAULT_USER_ID,       // DAY 5/6: server uses for long-term memory + RAG
+          // NOTE: history removed — server now owns conversation state (Day 5 change)
         }),
       });
 
@@ -194,8 +219,6 @@ export default function ChatPanel({ onTasksUpdated }) {
               break;
 
               // ── Slash command was detected by backend ──────────────────────
-              // DAY 3 ADDITION: backend confirms it recognised the slash command.
-              // We add a small system note in chat so user knows it fired.
             case 'slash_command':
               setMessages((prev) => [
                 ...prev,
@@ -204,6 +227,26 @@ export default function ChatPanel({ onTasksUpdated }) {
                   content: `Running ${event.command}...`,
                 },
               ]);
+              break;
+
+              // ── RAG search started (Day 6) ─────────────────────────────────
+              // Backend is searching vector store for similar past tasks
+            case 'rag_search_start':
+              setMessages((prev) => [
+                ...prev,
+                { role: 'system', content: '🔍 Searching task history...' },
+              ]);
+              break;
+
+              // ── RAG search complete (Day 6) ────────────────────────────────
+              // Shows how many similar tasks were found
+            case 'rag_search_complete':
+              if (event.count > 0) {
+                setMessages((prev) => [
+                  ...prev,
+                  { role: 'system', content: `📚 Found ${event.count} similar past tasks` },
+                ]);
+              }
               break;
 
               // ── Tasks changed in DB — refresh Timeline ─────────────────────
@@ -218,12 +261,6 @@ export default function ChatPanel({ onTasksUpdated }) {
                       m.id === assistantMsgId ? { ...m, streaming: false } : m,
                   ),
               );
-              // Update short-term memory — keep last 10 exchanges (20 messages)
-              historyRef.current = [
-                ...historyRef.current,
-                { role: 'user',      content: text },
-                { role: 'assistant', content: fullText },
-              ].slice(-20);
               break;
 
             case 'error':
@@ -334,8 +371,6 @@ export default function ChatPanel({ onTasksUpdated }) {
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
 function MessageBubble({ msg }) {
-  // System message (e.g. "Running /plan...")
-  // DAY 3 ADDITION: shows slash command confirmation in chat
   if (msg.role === 'system') {
     return (
         <div className="flex justify-center">
@@ -346,7 +381,6 @@ function MessageBubble({ msg }) {
     );
   }
 
-  // Tool call indicator
   if (msg.role === 'tool') {
     return (
         <div className="flex items-center gap-2 text-xs text-[#8888aa] font-mono py-1">
@@ -374,14 +408,12 @@ function MessageBubble({ msg }) {
                 : 'bg-white text-[#1a1a2e] border border-[#e0e0ec] rounded-bl-sm'
         }`}
         >
-          {/* Render line breaks from Claude's response */}
           {msg.content.split('\n').map((line, i, arr) => (
               <span key={i}>
             {line}
                 {i < arr.length - 1 && <br />}
           </span>
           ))}
-          {/* Blinking cursor while streaming */}
           {msg.streaming && (
               <span className="inline-block w-0.5 h-3.5 bg-[#7c6aff] ml-0.5 animate-pulse align-middle" />
           )}

@@ -19,7 +19,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "openai": "^4.77.0",
-    "uuid": "^11.0.5"
+    "uuid": "^11.0.5",
+    "voyageai": "^0.3.1"
   },
   "devDependencies": {
     "nodemon": "^3.1.9",

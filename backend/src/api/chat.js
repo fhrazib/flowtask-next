@@ -3,7 +3,8 @@
  * =======================================
  * Agentic Concepts #1 (Tool Use) + #2 (MCP) + #3 (Streaming SSE)
  *                  + #4 (Multi-Agent Orchestration) + #5 (Short-term Memory)
- *                  + #6 (Long-term Memory) + #7 (Prompt Caching) + #11 (Slash Commands)
+ *                  + #6 (Long-term Memory) + #7 (Prompt Caching) + #8 (RAG)
+ *                  + #11 (Slash Commands)
  *
  * DAY 5 CHANGES:
  * ──────────────
@@ -14,6 +15,24 @@
  * Added: setHistory() after orchestrator completes → saves full agentic loop history
  * Added: GET /api/memory + POST /api/memory endpoints for preference management
  * Added: POST /api/memory/seed for dev convenience (seed default prefs)
+ *
+ * DAY 6 CHANGES:
+ * ──────────────
+ * Added: userId passed to runOrchestrator() → enables RAG search scoped to user
+ *
+ * WHAT CHANGED ARCHITECTURALLY (Day 6):
+ * ──────────────────────────────────────
+ * Before Day 6:
+ *   chat.js → runOrchestrator({ messages, systemPrompt, useCache, ... })
+ *   Orchestrator had no way to scope vector search to the right user.
+ *
+ * After Day 6:
+ *   chat.js → runOrchestrator({ messages, systemPrompt, useCache, userId, ... })
+ *   Orchestrator uses userId to call searchSimilarTasks(query, userId)
+ *   so RAG results are always scoped to THIS user's completed task history.
+ *
+ * This is a minimal change — one new param. All RAG logic lives in
+ * orchestrator.js and taskEmbeddings.js, not here.
  *
  * WHAT CHANGED ARCHITECTURALLY (Day 5):
  * ──────────────────────────────────────
@@ -55,7 +74,7 @@ const prisma = new PrismaClient();
 router.post('/chat', async (req, res) => {
   // DAY 5: sessionId is now required. Frontend generates a UUID on mount and
   // keeps it for the lifetime of the browser tab.
-  // userId is the logged-in user (for long-term memory lookup).
+  // userId is the logged-in user (for long-term memory lookup + DAY 6 RAG search).
   const { message, sessionId, userId } = req.body;
 
   if (!message?.trim()) return res.status(400).json({ error: 'Message is required.' });
@@ -114,12 +133,17 @@ router.post('/chat', async (req, res) => {
     const messages = getHistory(sessionId);
 
     // ── Run the orchestrator ───────────────────────────────────────────────
-    // DAY 5 change: pass systemPrompt (cached blocks array) + cache: true
-    // Orchestrator passes these through to llmClient which applies cache_control
+    // DAY 5: pass systemPrompt (cached blocks array) + useCache: true
+    // DAY 6: pass userId so orchestrator can scope RAG search to this user
+    //
+    // userId already exists in scope from req.body destructuring above.
+    // The orchestrator uses it to call searchSimilarTasks(query, userId)
+    // so vector search only returns THIS user's completed task history.
     const { tasksModified, finalHistory } = await runOrchestrator({
       messages,
-      systemPrompt,   // NEW: pre-built cached prompt blocks
-      useCache: true, // NEW: tells llmClient to use cache_control mode
+      systemPrompt,   // DAY 5: pre-built cached prompt blocks
+      useCache: true, // DAY 5: tells llmClient to use cache_control mode
+      userId,         // DAY 6: enables RAG search scoped to this user
 
       onChunk: (text) => send({ type: 'chunk', text }),
 
