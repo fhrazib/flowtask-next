@@ -1,46 +1,19 @@
-# TASKS.md — FlowTask Dev Checklist
-> Machine-readable. Used by devLoopAgent.js on Day 7.
+# FlowTask — Task Checklist
 
-## Day 1 — Foundation
-- [x] D1-01: Repo structure
-- [x] D1-02: docker-compose.yml
-- [x] D1-03: Prisma schema
-- [x] D1-04: Express server + health check
-- [x] D1-05: llmClient.js abstraction
-- [x] D1-06: Next.js frontend scaffold
-- [x] D1-07: Timeline UI (hardcoded seed data)
+> This file is read by devLoopAgent.js (Agentic Dev Loop — Concept #12).
+> Format: [ ] = pending, [x] = complete, [~] = skipped
+> Each task must have a unique ID in the format TASK-XXX.
 
-## Day 2 — Tool Use + Streaming
-- [ ] D2-01: taskTools.js — 5 tool definitions
-- [ ] D2-02: POST /api/chat — SSE streaming endpoint
-- [ ] D2-03: ChatPanel — live streaming UI
-- [ ] D2-04: Claude CRUDs tasks via conversation
+## Day 7 — Polish & Completion
 
-## Day 3 — MCP + Hooks + Slash Commands
-- [ ] D3-01: taskMcpServer.js — custom MCP server
-- [ ] D3-02: Connect Claude to MCP server
-- [ ] D3-03: toolHooks.js — pre/post hooks
-- [ ] D3-04: slashRegistry.js — /plan /summarize
-- [ ] D3-05: Git MCP added
+- [x] TASK-001: Update CLAUDE.md to mark all 12 agentic concepts as complete
+- [ ] TASK-002: Add /api/slash-commands GET endpoint to expose command list to frontend
+- [ ] TASK-003: Remove temporary debug console.log statements from chat.js
+- [ ] TASK-004: Add error boundary to ChatPanel.jsx for graceful SSE failure display
+- [ ] TASK-005: Write README.md section documenting all 12 agentic concepts implemented
 
-## Day 4 — Multi-Agent Orchestration
-- [ ] D4-01: orchestrator.js
-- [ ] D4-02: schedulerAgent.js
-- [ ] D4-03: priorityAgent.js
+## Backlog
 
-## Day 5 — Memory + Prompt Caching
-- [ ] D5-01: shortTerm.js
-- [ ] D5-02: longTerm.js
-- [ ] D5-03: promptCache.js
-
-## Day 6 — RAG
-- [ ] D6-01: taskEmbeddings.js
-- [ ] D6-02: Vector search on /plan
-- [ ] D6-03: Duration suggestions from history
-
-## Day 7 — Skills + Dev Loop + Deploy
-- [ ] D7-01: planMyDay.js skill
-- [ ] D7-02: focusMode.js skill
-- [ ] D7-03: devLoopAgent.js
-- [ ] D7-04: Deploy
-- [ ] D7-05: Final CLAUDE.md update
+- [ ] TASK-006: Add JWT authentication to replace hardcoded user_default
+- [ ] TASK-007: Add task drag-and-drop rescheduling on Timeline
+- [ ] TASK-008: Expose /api/slash-commands to frontend autocomplete dropdown
