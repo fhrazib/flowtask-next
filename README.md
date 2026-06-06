@@ -398,8 +398,4 @@ flowtask/
 - **Skills are functions, not strings** — the upgrade from hardcoded prompt
   strings to callable functions that accept context is the entire point of the
   Skills pattern.
-```
 
----
-
-Save this as `README.md` in your project root, then confirm. After that we do the final step — updating `CLAUDE.md` — and then the Day 7 summary.
