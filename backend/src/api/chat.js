@@ -4,7 +4,7 @@
  * Agentic Concepts #1 (Tool Use) + #2 (MCP) + #3 (Streaming SSE)
  *                  + #4 (Multi-Agent Orchestration) + #5 (Short-term Memory)
  *                  + #6 (Long-term Memory) + #7 (Prompt Caching) + #8 (RAG)
- *                  + #11 (Slash Commands)
+ *                  + #9 (Skills) + #11 (Slash Commands)
  *
  * DAY 5 CHANGES:
  * ──────────────
@@ -20,6 +20,25 @@
  * ──────────────
  * Added: userId passed to runOrchestrator() → enables RAG search scoped to user
  *
+ * DAY 7 CHANGES:
+ * ──────────────
+ * Added: userPrefs extracted from userContext string → passed to resolveSlashCommand()
+ *        Skill-backed commands (/plan, /focus) now receive live user context
+ *        so the assembled prompt is personalised to THIS user's work hours,
+ *        focus preference, and name — not hardcoded defaults.
+ * Added: POST /api/dev-loop → triggers devLoopAgent (Concept #12: Agentic Dev Loop)
+ *
+ * WHAT CHANGED ARCHITECTURALLY (Day 7 — Skills):
+ * ────────────────────────────────────────────────
+ * Before Day 7:
+ *   resolveSlashCommand(message) → returns static string prompt
+ *
+ * After Day 7:
+ *   resolveSlashCommand(message, userPrefs) → /plan and /focus call skill
+ *   functions that produce dynamic, context-aware prompts.
+ *   userPrefs is parsed from the already-loaded userContext string —
+ *   no extra DB call needed.
+ *
  * WHAT CHANGED ARCHITECTURALLY (Day 6):
  * ──────────────────────────────────────
  * Before Day 6:
@@ -30,9 +49,6 @@
  *   chat.js → runOrchestrator({ messages, systemPrompt, useCache, userId, ... })
  *   Orchestrator uses userId to call searchSimilarTasks(query, userId)
  *   so RAG results are always scoped to THIS user's completed task history.
- *
- * This is a minimal change — one new param. All RAG logic lives in
- * orchestrator.js and taskEmbeddings.js, not here.
  *
  * WHAT CHANGED ARCHITECTURALLY (Day 5):
  * ──────────────────────────────────────
@@ -52,11 +68,8 @@
  * It only sends: { message, sessionId, userId }
  * The server is now the source of truth for conversation state.
  *
- * NEW ENDPOINTS:
- *   GET  /api/memory/:userId          → load all user preferences
- *   POST /api/memory/:userId          → save/update preferences
- *   POST /api/memory/:userId/seed     → seed defaults (dev/onboarding use)
- *   DELETE /api/memory/session/:id    → clear short-term session
+ * NEW ENDPOINTS (Day 7):
+ *   POST /api/dev-loop  → trigger agentic dev loop (read TASKS.md → approve → commit)
  */
 
 import express from 'express';
@@ -65,7 +78,8 @@ import { runOrchestrator } from '../agents/orchestrator.js';
 import { resolveSlashCommand } from '../slash/slashRegistry.js';
 import { getHistory, appendMessage, setHistory, clearHistory, getSessionCount } from '../memory/shortTerm.js';
 import { loadMemoryAsSystemContext, saveMemoryBulk, seedDefaultMemory, loadMemory } from '../memory/longTerm.js';
-import { buildCachedSystemPrompt, buildPlainSystemPrompt, buildTaskSummary } from '../llm/promptCache.js';
+import { buildCachedSystemPrompt, buildTaskSummary } from '../llm/promptCache.js';
+import { runDevLoop } from '../agents/devLoopAgent.js';  // DAY 7: Concept #12
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -90,11 +104,6 @@ router.post('/chat', async (req, res) => {
   const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
 
   try {
-    // ── Slash command detection ────────────────────────────────────────────
-    const resolved = resolveSlashCommand(message);
-    const resolvedMessage = resolved ? resolved.prompt : message;
-    if (resolved) send({ type: 'slash_command', command: resolved.trigger });
-
     // ── DAY 5: Load short-term history (server owns this now) ─────────────
     // getHistory returns [] for new sessions — safe on first message
     const history = getHistory(sessionId);
@@ -103,19 +112,37 @@ router.post('/chat', async (req, res) => {
     // Returns formatted string like "## User Context\n- Name: Razib\n..."
     // Empty string if user has no preferences yet — handled gracefully
     const userContext = userId ? await loadMemoryAsSystemContext(userId) : '';
-    // TEMPORARY DEBUG
     console.log('[debug] userContext:', userContext);
 
+    // ── DAY 7: Extract userPrefs from userContext for skill-backed commands ─
+    // Parses the formatted string produced by loadMemoryAsSystemContext().
+    // Example line: "- Work hours: 09:00 – 18:00"
+    // These are passed to resolveSlashCommand() so /plan and /focus skills
+    // can produce personalised prompts without an extra DB call.
+    const userPrefs = {
+      workHoursStart: userContext.match(/- Work hours: (\S+)/)?.[1]?.trim(),
+      workHoursEnd:   userContext.match(/- Work hours: \S+ – (\S+)/)?.[1]?.trim(),
+      focusTime:      userContext.match(/- Focus time preference: ([^\n]+)/)?.[1]?.trim(),
+      userName:       userContext.match(/- Name: ([^\n]+)/)?.[1]?.trim(),
+    };
+    console.log('[debug] userPrefs for skills:', userPrefs);
+
+    // ── Slash command detection ────────────────────────────────────────────
+    // DAY 7: userPrefs passed so skill-backed commands get live context.
+    // resolveSlashCommand() calls planMyDay(userPrefs) or focusMode(userPrefs)
+    // when the matched command's prompt is a function, otherwise returns
+    // the static string as before.
+    const resolved = resolveSlashCommand(message, userPrefs);
+    const resolvedMessage = resolved ? resolved.prompt : message;
+    if (resolved) send({ type: 'slash_command', command: resolved.trigger });
+
     // ── DAY 5: Load current tasks for system prompt ────────────────────────
-    // Include tasks in system prompt so Claude always knows what exists.
-    // This is the block that benefits most from prompt caching — it's large
-    // and stable within a conversation turn.
     const tasks = userId
         ? await prisma.task.findMany({
-          where: { userId },
-          include: { area: true },
-          orderBy: { createdAt: 'desc' },
-          take: 50, // cap at 50 tasks to avoid huge prompts
+          where:    { userId },
+          include:  { area: true },
+          orderBy:  { createdAt: 'desc' },
+          take: 50,
         })
         : [];
 
@@ -123,32 +150,22 @@ router.post('/chat', async (req, res) => {
 
     // ── DAY 5: Build cached system prompt ─────────────────────────────────
     // Returns array of Anthropic content blocks with cache_control markers.
-    // llmClient reads these when cache=true is passed.
     const systemPrompt = buildCachedSystemPrompt({ userContext, taskSummary });
-    console.log('[debug] systemPrompt type:', typeof systemPrompt, Array.isArray(systemPrompt), 'blocks:', systemPrompt.length);
+    console.log('[debug] systemPrompt blocks:', systemPrompt.length);
 
     // ── Append new user message to history ────────────────────────────────
-    // We do this BEFORE calling orchestrator so history is complete
     appendMessage(sessionId, { role: 'user', content: resolvedMessage });
     const messages = getHistory(sessionId);
 
     // ── Run the orchestrator ───────────────────────────────────────────────
-    // DAY 5: pass systemPrompt (cached blocks array) + useCache: true
-    // DAY 6: pass userId so orchestrator can scope RAG search to this user
-    //
-    // userId already exists in scope from req.body destructuring above.
-    // The orchestrator uses it to call searchSimilarTasks(query, userId)
-    // so vector search only returns THIS user's completed task history.
     const { tasksModified, finalHistory } = await runOrchestrator({
       messages,
       systemPrompt,   // DAY 5: pre-built cached prompt blocks
       useCache: true, // DAY 5: tells llmClient to use cache_control mode
       userId,         // DAY 6: enables RAG search scoped to this user
 
-      onChunk: (text) => send({ type: 'chunk', text }),
-
-      onToolUse: ({ name }) => send({ type: 'tool_start', tool: name }),
-
+      onChunk:      (text)  => send({ type: 'chunk', text }),
+      onToolUse:    ({ name }) => send({ type: 'tool_start', tool: name }),
       onAgentEvent: (event) => {
         send(event);
         console.log(`[chat] Agent event: ${JSON.stringify(event)}`);
@@ -156,9 +173,6 @@ router.post('/chat', async (req, res) => {
     });
 
     // ── DAY 5: Save updated history back to short-term store ───────────────
-    // The agentic loop adds tool_use and tool_result turns to history.
-    // We replace the session history with the complete post-loop history
-    // so the next turn has full context including intermediate tool calls.
     if (finalHistory) {
       setHistory(sessionId, finalHistory);
     }
@@ -174,9 +188,76 @@ router.post('/chat', async (req, res) => {
   }
 });
 
+// ─── POST /api/dev-loop ───────────────────────────────────────────────────────
+// DAY 7: Concept #12 — Agentic Dev Loop
+//
+// Triggers the dev loop agent which:
+//   1. Reads TASKS.md and picks the next [ ] item
+//   2. Streams SSE events back to the frontend
+//   3. Sends awaiting_manual_verify when ready for human approval
+//   4. On approval (POST /api/dev-loop/approve), commits via Git MCP
+//
+// This endpoint uses SSE — same pattern as /api/chat.
+// Frontend opens this stream when user clicks "Run Dev Loop" button.
+router.post('/dev-loop', async (req, res) => {
+  const { userId } = req.body;
+
+  // ── SSE headers ───────────────────────────────────────────────────────────
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+
+  try {
+    await runDevLoop({
+      userId,
+      onEvent: (event) => {
+        send(event);
+        console.log(`[dev-loop] ${JSON.stringify(event)}`);
+      },
+    });
+    send({ type: 'done' });
+  } catch (err) {
+    console.error('[dev-loop] Error:', err);
+    send({ type: 'error', message: err.message || 'Dev loop failed.' });
+  } finally {
+    res.end();
+  }
+});
+
+// ─── POST /api/dev-loop/approve ───────────────────────────────────────────────
+// DAY 7: Called by the frontend when user clicks "Approve" in the UI.
+// Signals the dev loop agent to proceed with the Git commit.
+// The agent stores pending commit state in devLoopAgent.js (module-level Map).
+router.post('/dev-loop/approve', async (req, res) => {
+  try {
+    const { taskId } = req.body;
+    const { approveTask } = await import('../agents/devLoopAgent.js');
+    const result = await approveTask(taskId);
+    res.json({ success: true, result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── POST /api/dev-loop/reject ────────────────────────────────────────────────
+// DAY 7: Called by the frontend when user clicks "Reject" in the UI.
+// Marks the task as skipped in TASKS.md without committing.
+router.post('/dev-loop/reject', async (req, res) => {
+  try {
+    const { taskId } = req.body;
+    const { rejectTask } = await import('../agents/devLoopAgent.js');
+    const result = await rejectTask(taskId);
+    res.json({ success: true, result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ─── GET /api/memory/:userId ──────────────────────────────────────────────────
-// Returns all stored preferences for a user.
-// Frontend uses this to populate the Settings panel.
 router.get('/memory/:userId', async (req, res) => {
   try {
     const memory = await loadMemory(req.params.userId);
@@ -187,8 +268,6 @@ router.get('/memory/:userId', async (req, res) => {
 });
 
 // ─── POST /api/memory/:userId ─────────────────────────────────────────────────
-// Save/update one or more preferences.
-// Body: { work_hours_start: "09:00", focus_time: "morning", ... }
 router.post('/memory/:userId', async (req, res) => {
   try {
     await saveMemoryBulk(req.params.userId, req.body);
@@ -199,9 +278,6 @@ router.post('/memory/:userId', async (req, res) => {
 });
 
 // ─── POST /api/memory/:userId/seed ────────────────────────────────────────────
-// Seeds default preferences for a new user.
-// Call this on first login or from a setup script.
-// Safe to call multiple times — won't overwrite existing values.
 router.post('/memory/:userId/seed', async (req, res) => {
   try {
     const { displayName } = req.body;
@@ -214,14 +290,12 @@ router.post('/memory/:userId/seed', async (req, res) => {
 });
 
 // ─── DELETE /api/memory/session/:sessionId ────────────────────────────────────
-// Clear short-term memory for a session (user clicks "New Chat").
 router.delete('/memory/session/:sessionId', (req, res) => {
   clearHistory(req.params.sessionId);
   res.json({ success: true });
 });
 
 // ─── GET /api/memory/sessions/count ──────────────────────────────────────────
-// Debug endpoint — how many active sessions in memory.
 router.get('/memory/sessions/count', (_req, res) => {
   res.json({ count: getSessionCount() });
 });
